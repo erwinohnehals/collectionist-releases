@@ -1,0 +1,147 @@
+# Builds the macOS app for one Collectionist tag and hands it back as a
+# workflow artifact, so the hand-cut release (`npm run release:publish` in the
+# app repo) can carry a Mac bundle beside the Windows installers it builds on
+# the release machine.
+#
+# **It lives here, in the public releases repository, because Actions is free
+# here.** The app repository is private, and a private repository's macOS
+# minutes are billed at ten times the Linux rate; a public one's standard
+# runners cost nothing. The source stays private: it is checked out with
+# `SOURCE_DEPLOY_KEY`, a read-only deploy key on erwinohnehals/Collectionist
+# and nothing else. What this repository makes public is this file and the run
+# logs, which are a compiler's output, never the source.
+#
+# Because the logs and the artifact are public:
+#   - Nothing secret is ever echoed. The only secret is the deploy key, which
+#     `actions/checkout` writes to a file and GitHub masks in any log.
+#   - There is deliberately no Rust cache: a cache in a public repository can be
+#     restored by a workflow a stranger's pull request brings, and it would hold
+#     the app's compiled crates. A cold build is slower and costs nothing.
+#   - The artifact is the disk image and the update tarball, the same two files
+#     the release publishes a few minutes later.
+#   - Fork pull requests need approval before any workflow runs
+#     (Settings → Actions → "Require approval for all external contributors").
+#
+# Started by `scripts/publish-release.mjs` in the app repo, or by hand:
+#
+#   gh workflow run macos.yml -R erwinohnehals/collectionist-releases -f tag=v0.2.0
+#
+# One universal build rather than one per chip: the disk image names no chip,
+# so the website offers it to every Mac, and the publisher writes it into
+# `latest.json` under both `darwin-aarch64` and `darwin-x86_64`.
+#
+# **The update package is signed on the release machine, not here.** Tauri
+# refuses to build with `createUpdaterArtifacts` on and no private key, so the
+# build signs with a keypair minted on the runner and thrown away with it; the
+# publisher discards that `.sig` and signs `Collectionist.app.tar.gz` with the
+# real key in `~/.tauri`. The private key never leaves the release machine.
+#
+# Optional, and all-or-nothing (see "Signing for macOS" in the app repo's
+# RELEASING.md): APPLE_SIGNING_IDENTITY, APPLE_CERTIFICATE,
+# APPLE_CERTIFICATE_PASSWORD, APPLE_ID, APPLE_PASSWORD, APPLE_TEAM_ID, as
+# secrets of *this* repository. Without them the app is signed ad hoc.
+name: macOS build
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'The Collectionist tag to build (v0.2.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+
+    steps:
+      - name: Check out the app at the tag
+        uses: actions/checkout@v4
+        with:
+          repository: erwinohnehals/Collectionist
+          ref: ${{ inputs.tag }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          # A universal binary is both of these, lipo'd together.
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Test the HEIC decoder on a real Mac
+        # ImageIO is the one decoder no Windows machine can run, so this is the
+        # only place `heic/image_io.rs` is exercised before it ships. The
+        # frontend is built first because `generate_context!` reads `dist/` at
+        # compile time.
+        run: |
+          npm run build
+          cargo test --manifest-path src-tauri/Cargo.toml --lib heic
+
+      - name: Choose the Apple signing identity
+        # Every Apple variable is passed through only when it is set: an empty
+        # `APPLE_SIGNING_IDENTITY` is not "skip signing" to the bundler, it is
+        # an identity named "". With no identity the app is signed ad hoc
+        # (`-`), which is what lets an Apple silicon Mac run it at all.
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -z "$APPLE_SIGNING_IDENTITY" ]; then
+            echo "APPLE_SIGNING_IDENTITY=-" >> "$GITHUB_ENV"
+            echo "::notice::No APPLE_SIGNING_IDENTITY secret, so the app is signed ad hoc and not notarized."
+            exit 0
+          fi
+          for name in APPLE_SIGNING_IDENTITY APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            value="${!name}"
+            if [ -z "$value" ]; then
+              echo "::error::$name is not set, and Apple signing is all-or-nothing (see RELEASING.md)."
+              exit 1
+            fi
+            echo "$name=$value" >> "$GITHUB_ENV"
+          done
+          echo "Signing with a Developer ID and notarizing."
+
+      - name: Mint a throwaway update-signing key
+        # Only so the build runs; its signature is replaced on the release
+        # machine. The key lives in the runner's temp folder and dies with it.
+        run: |
+          npx tauri signer generate -w "$RUNNER_TEMP/throwaway.key" -p "" --force > /dev/null
+          echo "TAURI_SIGNING_PRIVATE_KEY=$RUNNER_TEMP/throwaway.key" >> "$GITHUB_ENV"
+          echo "TAURI_SIGNING_PRIVATE_KEY_PASSWORD=" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: npm run tauri build -- --target universal-apple-darwin
+
+      - name: Collect the bundle
+        # The disk image is what a person downloads; the tarball is what the
+        # updater downloads, once the publisher has signed it. The runner's own
+        # `.sig` is deliberately left behind.
+        run: |
+          out=src-tauri/target/universal-apple-darwin/release/bundle
+          mkdir -p macos
+          cp "$out"/dmg/*.dmg "$out"/macos/*.app.tar.gz macos/
+          ls -la macos
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ inputs.tag }}
+          path: macos/
+          if-no-files-found: error
+          retention-days: 3
